@@ -20,14 +20,22 @@ fn main() {
         .add_systems(OnEnter(GameState::Menu), set_up_menu)
         .add_systems(Update, menu.run_if(in_state(GameState::Menu)))
         .add_systems(OnEnter(GameState::Loading), start_game)
+        .add_systems(OnEnter(GameState::PreTraining), start_train)
         .add_systems(
             Update,
-            (update_bird, update_pipes, check_death, apply_skill)
-                .run_if(in_state(GameState::Running)),
+            (update_bird, check_death, apply_skill).run_if(in_state(GameState::Running)),
+        )
+        .add_systems(
+            Update,
+            (check_death_train, update_train_bird).run_if(in_state(GameState::Training)),
+        )
+        .add_systems(
+            Update,
+            update_pipes.run_if(in_state(GameState::Running).or(in_state(GameState::Training))),
         )
         .add_systems(
             FixedUpdate,
-            update_score.run_if(in_state(GameState::Running)),
+            update_score.run_if(in_state(GameState::Running).or(in_state(GameState::Training))),
         )
         .add_systems(OnExit(GameState::Running), clear)
         .init_state::<GameState>()
@@ -61,7 +69,9 @@ pub enum GameState {
     #[default]
     Menu,
     Loading,
+    PreTraining,
     Running,
+    Training,
 }
 
 #[derive(Component)]
@@ -83,6 +93,11 @@ struct Ability {
     resistance: bool,
     slowdown: bool,
     timer: Timer,
+}
+
+#[derive(Component)]
+struct NetWork {
+    weights: [f32; 3],
 }
 
 fn set_up_menu(mut commands: Commands) {
@@ -119,6 +134,10 @@ fn menu(
     if key.just_pressed(KeyCode::Space) {
         commands.entity(query.single().unwrap()).despawn();
         next_state.set(GameState::Loading);
+    }
+    if key.just_pressed(KeyCode::Tab) {
+        commands.entity(query.single().unwrap()).despawn();
+        next_state.set(GameState::PreTraining);
     }
 }
 
@@ -173,6 +192,44 @@ fn start_game(
     state.set(GameState::Running);
 }
 
+fn start_train(
+    mut commands: Commands,
+    game_assets: Res<GameAssets>,
+    mut state: ResMut<NextState<GameState>>,
+    mut query: Query<&mut Score>,
+) {
+    let mut rng = rand::rng();
+    for i in 0..10 {
+        let weight = [
+            rng.random_range(-1.0..1.0),
+            rng.random_range(-1.0..1.0),
+            rng.random_range(-1.0..1.0),
+        ];
+        commands.spawn((
+            Sprite {
+                image: game_assets.bird.clone(),
+                ..Default::default()
+            },
+            Transform::from_xyz(0.0, i as f32 * 32. - 128., 0.0)
+                .with_scale(Vec3::splat(PIXEL_RATIO)),
+            Bird { velocity: 0.0 },
+            NetWork {
+                weights: weight.into(),
+            },
+        ));
+    }
+
+    let mut rand = rand::rng();
+    spawn_pipes(
+        &mut commands,
+        &mut rand,
+        game_assets.size,
+        &game_assets.pipe,
+    );
+    query.single_mut().unwrap().0 = 0;
+    state.set(GameState::Training);
+}
+
 fn update_score(mut query: Query<(&mut Score, &mut Text)>) {
     let (mut score, mut text) = query.single_mut().unwrap();
     **text = format!("Your Score: {}", score.0);
@@ -201,6 +258,50 @@ fn update_bird(
 
         if key.just_pressed(KeyCode::KeyC) {
             ability.slowdown = !ability.slowdown;
+        }
+
+        bird.velocity -= GRAVITY * time.delta_secs();
+        transform.translation.y += bird.velocity * time.delta_secs();
+
+        transform.rotation = Quat::from_rotation_z(
+            f32::clamp(bird.velocity / RATIO_ANGLE, -90.0, 90.0).to_radians(),
+        );
+    }
+}
+
+fn update_train_bird(
+    mut query: Query<(&mut Transform, &mut Bird, &NetWork)>,
+    pipes: Query<(&Transform, &Pipe), Without<Bird>>,
+    time: Res<Time>,
+) {
+    for (mut transform, mut bird, network) in query.iter_mut() {
+        // Update the transform and network as needed
+        let mut min_distance = f32::INFINITY;
+        let mut y_distance = 0.0;
+        for (pipe_transform, pipe) in pipes.iter() {
+            if pipe.0 < 0. {
+                continue;
+            }
+            let distance = pipe_transform.translation.x - transform.translation.x;
+            if distance > 0. && distance < min_distance {
+                min_distance = distance;
+                y_distance = pipe_transform.translation.y - transform.translation.y;
+            }
+        }
+
+        let w_1 = bird.velocity;
+        let w_2 = y_distance;
+        let w_3 = min_distance;
+
+        let input = [w_1, w_2, w_3];
+
+        let mut output = 0.;
+        for i in 0..3 {
+            output += input[i] * network.weights[i];
+        }
+
+        if output > 0. {
+            bird.velocity = FLAP_FORCE;
         }
 
         bird.velocity -= GRAVITY * time.delta_secs();
@@ -249,6 +350,33 @@ fn check_death(
             );
             if collision(&pipe_rect, &bird_rect) {
                 state.set(GameState::Menu);
+                break;
+            }
+        }
+    }
+}
+
+fn check_death_train(
+    bird: Query<(&Transform, Entity), With<Bird>>,
+    pipes: Query<&Transform, With<Pipe>>,
+    mut commands: Commands,
+) {
+    for (bird_transform, entity) in bird.iter() {
+        if bird_transform.translation.y < -256. || bird_transform.translation.y > 256. {
+            commands.entity(entity).despawn();
+            break;
+        }
+        for pipe_transform in pipes.iter() {
+            let pipe_rect = Rect::from_center_size(
+                pipe_transform.translation.truncate(),
+                Vec2::new(PIPE_WIDTH * PIXEL_RATIO, PIPE_HEIGHT * PIXEL_RATIO),
+            );
+            let bird_rect = Rect::from_center_size(
+                bird_transform.translation.truncate(),
+                Vec2::new(12.0 * PIXEL_RATIO, 8.0 * PIXEL_RATIO),
+            );
+            if collision(&pipe_rect, &bird_rect) {
+                commands.entity(entity).despawn();
                 break;
             }
         }
