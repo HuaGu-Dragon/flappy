@@ -1,13 +1,13 @@
 use bevy::prelude::Resource;
 use rand::{RngExt, rngs::ThreadRng};
 
-const INPUT_COUNT: usize = 4;
-const HIDDEN_COUNT: usize = 8;
+pub const SENSOR_COUNT: usize = 4;
+const HIDDEN_LAYERS: [usize; 1] = [8];
 const OUTPUT_COUNT: usize = 1;
 const ELITE_COUNT: usize = 2;
-const TOURNAMENT_SIZE: usize = 3;
-const MUTATION_RATE: f32 = 0.08;
-const MUTATION_STRENGTH: f32 = 0.25;
+const TOURNAMENT_SIZE: usize = 5;
+const MUTATION_RATE: f32 = 0.12;
+const MUTATION_STRENGTH: f32 = 0.35;
 
 #[derive(Resource)]
 pub struct TrainingSession {
@@ -138,18 +138,26 @@ pub struct NeuralNetwork {
 
 impl NeuralNetwork {
     fn random(rng: &mut ThreadRng) -> Self {
+        let mut layer_sizes = Vec::with_capacity(HIDDEN_LAYERS.len() + 2);
+        layer_sizes.push(SENSOR_COUNT);
+        layer_sizes.extend(HIDDEN_LAYERS);
+        layer_sizes.push(OUTPUT_COUNT);
+
         Self {
-            layers: vec![
-                Layer::random(INPUT_COUNT, HIDDEN_COUNT, rng),
-                Layer::random(HIDDEN_COUNT, OUTPUT_COUNT, rng),
-            ],
+            layers: layer_sizes
+                .windows(2)
+                .map(|sizes| Layer::random(sizes[0], sizes[1], rng))
+                .collect(),
         }
     }
 
-    pub fn activate(&self, inputs: [f32; INPUT_COUNT]) -> f32 {
+    pub fn activate(&self, inputs: [f32; SENSOR_COUNT]) -> f32 {
         let mut values = inputs.to_vec();
-        for layer in &self.layers {
+        for (index, layer) in self.layers.iter().enumerate() {
             values = layer.activate(&values);
+            if index == self.layers.len() - 1 {
+                values.iter_mut().for_each(|value| *value = sigmoid(*value));
+            }
         }
         values.first().copied().unwrap_or_default()
     }
@@ -288,4 +296,8 @@ fn mutate_gene(gene: &mut f32, rng: &mut ThreadRng) {
     }
 
     *gene = (*gene + rng.random_range(-MUTATION_STRENGTH..MUTATION_STRENGTH)).clamp(-3.0, 3.0);
+}
+
+fn sigmoid(value: f32) -> f32 {
+    1.0 / (1.0 + (-value).exp())
 }

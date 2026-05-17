@@ -4,7 +4,7 @@ use bevy::{
     prelude::*,
     window::{PrimaryWindow, WindowResolution},
 };
-use genetic::{NeuralNetwork, TrainingSession};
+use genetic::{NeuralNetwork, SENSOR_COUNT, TrainingSession};
 use rand::{RngExt, rngs::ThreadRng};
 
 fn main() {
@@ -26,6 +26,7 @@ fn main() {
         .add_systems(OnEnter(GameState::Menu), set_up_menu)
         .add_systems(Update, menu.run_if(in_state(GameState::Menu)))
         .add_systems(OnEnter(GameState::Loading), start_round)
+        .add_systems(Update, exit_to_menu.run_if(in_state(GameState::Playing)))
         .add_systems(
             Update,
             update_player_birds.run_if(in_state(GameState::Playing).and(in_game_mode)),
@@ -38,34 +39,31 @@ fn main() {
             Update,
             (update_pipes, check_bird_deaths).run_if(in_state(GameState::Playing)),
         )
-        .add_systems(
-            FixedUpdate,
-            update_score.run_if(in_state(GameState::Playing)),
-        )
+        .add_systems(Update, update_score.run_if(in_state(GameState::Playing)))
         .add_systems(OnExit(GameState::Playing), clear_round)
         .init_state::<GameState>()
         .insert_resource(GameMode::default())
         .insert_resource(TrainingSession::default())
-        .insert_resource(Time::<Fixed>::from_seconds(0.5))
         .run();
 }
 
 const PIXEL_RATIO: f32 = 4.0;
 
-const GRAVITY: f32 = 1400.;
-const FLAP_FORCE: f32 = 350.;
+const GRAVITY: f32 = 1000.;
+const FLAP_FORCE: f32 = 340.;
 const RATIO_ANGLE: f32 = 9.;
 
 const GAME_BIRD_COUNT: usize = 1;
-const TRAINING_BIRD_COUNT: usize = 10;
+const TRAINING_BIRD_COUNT: usize = 50;
+const TRAINING_FLAP_THRESHOLD: f32 = 0.5;
 
 const PIPE_AMOUNT: usize = 4;
 const PIPE_WIDTH: f32 = 18.;
 const PIPE_HEIGHT: f32 = 144.;
-const PIPE_VERTICAL_GAP: f32 = 15.;
-const PIPE_VERTICAL_OFFSET: f32 = 30.;
-const PIPE_HORIZONTAL_GAP: f32 = 60.;
-const PIPE_SPEED: f32 = 200.;
+const PIPE_VERTICAL_GAP: f32 = 25.;
+const PIPE_VERTICAL_OFFSET: f32 = 22.;
+const PIPE_HORIZONTAL_GAP: f32 = 75.;
+const PIPE_SPEED: f32 = 160.;
 
 #[derive(Resource)]
 pub struct GameAssets {
@@ -283,8 +281,10 @@ fn update_score(
     mut query: Query<(&mut Score, &mut Text)>,
     mode: Res<GameMode>,
     training: Res<TrainingSession>,
+    time: Res<Time>,
 ) {
     let (mut score, mut text) = query.single_mut().unwrap();
+    score.0 += (time.delta_secs() * 1000.0) as u64;
     **text = format_score_text(
         score.0,
         *mode,
@@ -293,7 +293,6 @@ fn update_score(
         training.last_generation_best_fitness(),
         training.best_ever_fitness(),
     );
-    score.0 += 100;
 }
 
 fn format_score_text(
@@ -340,7 +339,7 @@ fn update_training_birds(
 ) {
     for (mut transform, mut bird, network) in query.iter_mut() {
         let mut pipe_distance = f32::INFINITY;
-        let mut gap_y_distance = 0.0;
+        let mut gap_center_y = 0.0;
         for (pipe_transform, pipe) in pipes.iter() {
             if pipe.0 < 0. {
                 continue;
@@ -348,25 +347,49 @@ fn update_training_birds(
             let distance = pipe_transform.translation.x - transform.translation.x;
             if distance > 0. && distance < pipe_distance {
                 pipe_distance = distance;
-                let gap_y = pipe_transform.translation.y - get_centered_pipe_position();
-                gap_y_distance = gap_y - transform.translation.y;
+                gap_center_y = pipe_transform.translation.y - get_centered_pipe_position();
             }
         }
 
         let pipe_distance = pipe_distance.min(512.0);
-        let input = [
-            transform.translation.y / 256.0,
-            bird.velocity / FLAP_FORCE,
-            pipe_distance / 512.0,
-            gap_y_distance / 256.0,
-        ];
+        let input = build_training_inputs(
+            transform.translation.y,
+            bird.velocity,
+            pipe_distance,
+            gap_center_y,
+        );
         let output = network.brain.activate(input);
 
-        if output > 0. {
+        if output > TRAINING_FLAP_THRESHOLD {
             bird.velocity = FLAP_FORCE;
         }
 
         apply_bird_physics(&mut transform, &mut bird, time.delta_secs());
+    }
+}
+
+fn build_training_inputs(
+    bird_y: f32,
+    bird_velocity: f32,
+    pipe_distance: f32,
+    gap_center_y: f32,
+) -> [f32; SENSOR_COUNT] {
+    [
+        (bird_y / 256.0).clamp(-1.0, 1.0),
+        (bird_velocity / 600.0).clamp(-1.0, 1.0),
+        (pipe_distance / 512.0).clamp(0.0, 1.0),
+        (gap_center_y / 256.0).clamp(-1.0, 1.0),
+    ]
+}
+
+fn exit_to_menu(
+    key: Res<ButtonInput<KeyCode>>,
+    mut mode: ResMut<GameMode>,
+    mut state: ResMut<NextState<GameState>>,
+) {
+    if key.just_pressed(KeyCode::Escape) {
+        *mode = GameMode::Game;
+        state.set(GameState::Menu);
     }
 }
 
