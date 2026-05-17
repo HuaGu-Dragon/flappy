@@ -13,6 +13,8 @@ const MUTATION_STRENGTH: f32 = 0.25;
 pub struct TrainingSession {
     generation: u64,
     population: Vec<Individual>,
+    last_generation_best_fitness: u64,
+    best_ever_fitness: u64,
 }
 
 impl Default for TrainingSession {
@@ -20,6 +22,8 @@ impl Default for TrainingSession {
         Self {
             generation: 1,
             population: Vec::new(),
+            last_generation_best_fitness: 0,
+            best_ever_fitness: 0,
         }
     }
 }
@@ -28,18 +32,28 @@ impl TrainingSession {
     pub fn reset(&mut self) {
         self.generation = 1;
         self.population.clear();
+        self.last_generation_best_fitness = 0;
+        self.best_ever_fitness = 0;
     }
 
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
-    pub fn best_fitness(&self) -> u64 {
+    pub fn current_best_fitness(&self) -> u64 {
         self.population
             .iter()
             .map(|individual| individual.fitness)
             .max()
             .unwrap_or(0)
+    }
+
+    pub fn last_generation_best_fitness(&self) -> u64 {
+        self.last_generation_best_fitness
+    }
+
+    pub fn best_ever_fitness(&self) -> u64 {
+        self.best_ever_fitness
     }
 
     pub fn prepare_generation(&mut self, population_size: usize) {
@@ -63,6 +77,7 @@ impl TrainingSession {
     pub fn record_fitness(&mut self, index: usize, fitness: u64) {
         if let Some(individual) = self.population.get_mut(index) {
             individual.fitness = individual.fitness.max(fitness);
+            self.best_ever_fitness = self.best_ever_fitness.max(individual.fitness);
         }
     }
 
@@ -70,6 +85,14 @@ impl TrainingSession {
         self.prepare_generation(population_size);
         self.population
             .sort_by(|left, right| right.fitness.cmp(&left.fitness));
+        self.last_generation_best_fitness = self
+            .population
+            .first()
+            .map(|individual| individual.fitness)
+            .unwrap_or(0);
+        self.best_ever_fitness = self
+            .best_ever_fitness
+            .max(self.last_generation_best_fitness);
 
         let parents = self.population.clone();
         let mut rng = rand::rng();

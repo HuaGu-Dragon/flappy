@@ -214,7 +214,9 @@ fn start_round(
         score.0,
         *mode,
         training.generation(),
-        training.best_fitness(),
+        training.current_best_fitness(),
+        training.last_generation_best_fitness(),
+        training.best_ever_fitness(),
     );
     state.set(GameState::Playing);
 }
@@ -287,18 +289,31 @@ fn update_score(
         score.0,
         *mode,
         training.generation(),
-        training.best_fitness(),
+        training.current_best_fitness(),
+        training.last_generation_best_fitness(),
+        training.best_ever_fitness(),
     );
     score.0 += 100;
 }
 
-fn format_score_text(score: u64, mode: GameMode, generation: u64, best_fitness: u64) -> String {
+fn format_score_text(
+    score: u64,
+    mode: GameMode,
+    generation: u64,
+    current_best_fitness: u64,
+    last_generation_best_fitness: u64,
+    best_ever_fitness: u64,
+) -> String {
     match mode {
         GameMode::Game => format!("Your Score: {}", score),
         GameMode::Training => {
             format!(
-                "Generation: {}\nScore: {}\nBest Fitness: {}",
-                generation, score, best_fitness
+                "Generation: {}\nScore: {}\nCurrent Best: {}\nLast Best: {}\nBest Ever: {}",
+                generation,
+                score,
+                current_best_fitness,
+                last_generation_best_fitness,
+                best_ever_fitness
             )
         }
     }
@@ -338,6 +353,7 @@ fn update_training_birds(
             }
         }
 
+        let pipe_distance = pipe_distance.min(512.0);
         let input = [
             transform.translation.y / 256.0,
             bird.velocity / FLAP_FORCE,
