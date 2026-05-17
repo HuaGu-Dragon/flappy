@@ -1,7 +1,10 @@
+mod genetic;
+
 use bevy::{
     prelude::*,
     window::{PrimaryWindow, WindowResolution},
 };
+use genetic::{NeuralNetwork, TrainingSession};
 use rand::{RngExt, rngs::ThreadRng};
 
 fn main() {
@@ -78,44 +81,6 @@ enum GameMode {
     Training,
 }
 
-#[derive(Resource, Default)]
-struct TrainingSession {
-    generation: u64,
-    networks: Vec<[f32; 3]>,
-}
-
-impl TrainingSession {
-    fn reset(&mut self) {
-        self.generation = 1;
-        self.networks.clear();
-    }
-
-    fn ensure_networks(&mut self) {
-        if self.generation == 0 {
-            self.generation = 1;
-        }
-
-        if !self.networks.is_empty() {
-            return;
-        }
-
-        let mut rng = rand::rng();
-        self.networks = (0..TRAINING_BIRD_COUNT)
-            .map(|_| {
-                [
-                    rng.random_range(-1.0..1.0),
-                    rng.random_range(-1.0..1.0),
-                    rng.random_range(-1.0..1.0),
-                ]
-            })
-            .collect();
-    }
-
-    fn next_generation(&mut self) {
-        self.generation += 1;
-    }
-}
-
 #[derive(States, Default, Clone, Eq, PartialEq, Debug, Hash)]
 pub enum GameState {
     #[default]
@@ -140,7 +105,8 @@ struct Menu;
 
 #[derive(Component)]
 struct Network {
-    weights: [f32; 3],
+    population_index: usize,
+    brain: NeuralNetwork,
 }
 
 fn in_game_mode(mode: Res<GameMode>) -> bool {
@@ -244,7 +210,12 @@ fn start_round(
     );
     let (mut score, mut text) = query.single_mut().unwrap();
     score.0 = 0;
-    **text = format_score_text(score.0, *mode, training.generation);
+    **text = format_score_text(
+        score.0,
+        *mode,
+        training.generation(),
+        training.best_fitness(),
+    );
     state.set(GameState::Playing);
 }
 
@@ -283,9 +254,9 @@ fn spawn_training_birds(
     game_assets: &GameAssets,
     training: &mut TrainingSession,
 ) {
-    training.ensure_networks();
+    training.prepare_generation(TRAINING_BIRD_COUNT);
 
-    for (i, weight) in training.networks.iter().copied().enumerate() {
+    for (i, brain) in training.population() {
         commands.spawn((
             Sprite {
                 image: game_assets.bird.clone(),
@@ -294,7 +265,10 @@ fn spawn_training_birds(
             Transform::from_xyz(0.0, bird_spawn_y(i, TRAINING_BIRD_COUNT), 0.0)
                 .with_scale(Vec3::splat(PIXEL_RATIO)),
             Bird { velocity: 0.0 },
-            Network { weights: weight },
+            Network {
+                population_index: i,
+                brain: brain.clone(),
+            },
         ));
     }
 }
@@ -309,14 +283,24 @@ fn update_score(
     training: Res<TrainingSession>,
 ) {
     let (mut score, mut text) = query.single_mut().unwrap();
-    **text = format_score_text(score.0, *mode, training.generation);
+    **text = format_score_text(
+        score.0,
+        *mode,
+        training.generation(),
+        training.best_fitness(),
+    );
     score.0 += 100;
 }
 
-fn format_score_text(score: u64, mode: GameMode, generation: u64) -> String {
+fn format_score_text(score: u64, mode: GameMode, generation: u64, best_fitness: u64) -> String {
     match mode {
         GameMode::Game => format!("Your Score: {}", score),
-        GameMode::Training => format!("Generation: {}\nScore: {}", generation, score),
+        GameMode::Training => {
+            format!(
+                "Generation: {}\nScore: {}\nBest Fitness: {}",
+                generation, score, best_fitness
+            )
+        }
     }
 }
 
@@ -340,25 +324,27 @@ fn update_training_birds(
     time: Res<Time>,
 ) {
     for (mut transform, mut bird, network) in query.iter_mut() {
-        let mut min_distance = f32::INFINITY;
-        let mut y_distance = 0.0;
+        let mut pipe_distance = f32::INFINITY;
+        let mut gap_y_distance = 0.0;
         for (pipe_transform, pipe) in pipes.iter() {
             if pipe.0 < 0. {
                 continue;
             }
             let distance = pipe_transform.translation.x - transform.translation.x;
-            if distance > 0. && distance < min_distance {
-                min_distance = distance;
-                y_distance = pipe_transform.translation.y - transform.translation.y;
+            if distance > 0. && distance < pipe_distance {
+                pipe_distance = distance;
+                let gap_y = pipe_transform.translation.y - get_centered_pipe_position();
+                gap_y_distance = gap_y - transform.translation.y;
             }
         }
 
-        let input = [bird.velocity, y_distance, min_distance];
-        let output = input
-            .iter()
-            .zip(network.weights.iter())
-            .map(|(input, weight)| input * weight)
-            .sum::<f32>();
+        let input = [
+            transform.translation.y / 256.0,
+            bird.velocity / FLAP_FORCE,
+            pipe_distance / 512.0,
+            gap_y_distance / 256.0,
+        ];
+        let output = network.brain.activate(input);
 
         if output > 0. {
             bird.velocity = FLAP_FORCE;
@@ -390,17 +376,22 @@ fn update_pipes(mut query: Query<(&Pipe, &mut Transform)>, time: Res<Time>, game
 }
 
 fn check_bird_deaths(
-    bird: Query<(&Transform, Entity), With<Bird>>,
+    bird: Query<(&Transform, Entity, Option<&Network>), With<Bird>>,
     pipes: Query<&Transform, With<Pipe>>,
     mode: Res<GameMode>,
+    score: Query<&Score>,
     mut training: ResMut<TrainingSession>,
     mut commands: Commands,
     mut state: ResMut<NextState<GameState>>,
 ) {
     let mut birds_to_despawn = Vec::new();
+    let current_fitness = score.single().map(|score| score.0).unwrap_or_default();
 
-    for (bird_transform, entity) in bird.iter() {
+    for (bird_transform, entity, network) in bird.iter() {
         if is_bird_dead(bird_transform, &pipes) {
+            if let Some(network) = network {
+                training.record_fitness(network.population_index, current_fitness);
+            }
             birds_to_despawn.push(entity);
         }
     }
@@ -414,7 +405,7 @@ fn check_bird_deaths(
                 state.set(GameState::Menu);
             }
             GameMode::Training => {
-                training.next_generation();
+                training.evolve_next_generation(TRAINING_BIRD_COUNT);
                 state.set(GameState::Loading);
             }
         }
