@@ -1,5 +1,8 @@
-use bevy::{prelude::*, window::PrimaryWindow};
-use rand::{Rng, rngs::ThreadRng};
+use bevy::{
+    prelude::*,
+    window::{PrimaryWindow, WindowResolution},
+};
+use rand::{RngExt, rngs::ThreadRng};
 
 fn main() {
     App::new()
@@ -8,7 +11,7 @@ fn main() {
                 .set(WindowPlugin {
                     primary_window: Some(Window {
                         title: "Flappy Bird".to_string(),
-                        resolution: (512.0, 512.0).into(),
+                        resolution: WindowResolution::new(512, 512),
                         position: WindowPosition::Centered(MonitorSelection::Primary),
                         ..Default::default()
                     }),
@@ -19,26 +22,26 @@ fn main() {
         .add_systems(Startup, set_up)
         .add_systems(OnEnter(GameState::Menu), set_up_menu)
         .add_systems(Update, menu.run_if(in_state(GameState::Menu)))
-        .add_systems(OnEnter(GameState::Loading), start_game)
-        .add_systems(OnEnter(GameState::PreTraining), start_train)
+        .add_systems(OnEnter(GameState::Loading), start_round)
         .add_systems(
             Update,
-            (update_bird, check_death, apply_skill).run_if(in_state(GameState::Running)),
+            update_player_birds.run_if(in_state(GameState::Playing).and(in_game_mode)),
         )
         .add_systems(
             Update,
-            (check_death_train, update_train_bird).run_if(in_state(GameState::Training)),
+            update_training_birds.run_if(in_state(GameState::Playing).and(in_training_mode)),
         )
         .add_systems(
             Update,
-            update_pipes.run_if(in_state(GameState::Running).or(in_state(GameState::Training))),
+            (update_pipes, check_bird_deaths).run_if(in_state(GameState::Playing)),
         )
         .add_systems(
             FixedUpdate,
-            update_score.run_if(in_state(GameState::Running).or(in_state(GameState::Training))),
+            update_score.run_if(in_state(GameState::Playing)),
         )
-        .add_systems(OnExit(GameState::Running), clear)
+        .add_systems(OnExit(GameState::Playing), clear_round)
         .init_state::<GameState>()
+        .insert_resource(GameMode::default())
         .insert_resource(Time::<Fixed>::from_seconds(0.5))
         .run();
 }
@@ -48,6 +51,9 @@ const PIXEL_RATIO: f32 = 4.0;
 const GRAVITY: f32 = 1400.;
 const FLAP_FORCE: f32 = 350.;
 const RATIO_ANGLE: f32 = 9.;
+
+const GAME_BIRD_COUNT: usize = 1;
+const TRAINING_BIRD_COUNT: usize = 10;
 
 const PIPE_AMOUNT: usize = 4;
 const PIPE_WIDTH: f32 = 18.;
@@ -64,14 +70,19 @@ pub struct GameAssets {
     pub size: f32,
 }
 
+#[derive(Resource, Default, Clone, Copy, Eq, PartialEq, Debug)]
+enum GameMode {
+    #[default]
+    Game,
+    Training,
+}
+
 #[derive(States, Default, Clone, Eq, PartialEq, Debug, Hash)]
 pub enum GameState {
     #[default]
     Menu,
     Loading,
-    PreTraining,
-    Running,
-    Training,
+    Playing,
 }
 
 #[derive(Component)]
@@ -89,15 +100,16 @@ struct Pipe(f32);
 struct Menu;
 
 #[derive(Component)]
-struct Ability {
-    resistance: bool,
-    slowdown: bool,
-    timer: Timer,
+struct Network {
+    weights: [f32; 3],
 }
 
-#[derive(Component)]
-struct NetWork {
-    weights: [f32; 3],
+fn in_game_mode(mode: Res<GameMode>) -> bool {
+    *mode == GameMode::Game
+}
+
+fn in_training_mode(mode: Res<GameMode>) -> bool {
+    *mode == GameMode::Training
 }
 
 fn set_up_menu(mut commands: Commands) {
@@ -113,11 +125,12 @@ fn set_up_menu(mut commands: Commands) {
             Menu,
         ))
         .with_child((
-            Text::new("Press Space to Start"),
+            Text::new("Press Space to Start\nPress T to Train"),
             TextFont {
                 font_size: 16.0,
                 ..default()
             },
+            TextLayout::new_with_justify(Justify::Center),
             Node {
                 height: Val::Px(100.),
                 ..default()
@@ -128,16 +141,24 @@ fn set_up_menu(mut commands: Commands) {
 fn menu(
     mut commands: Commands,
     key: Res<ButtonInput<KeyCode>>,
+    mut mode: ResMut<GameMode>,
     mut next_state: ResMut<NextState<GameState>>,
     query: Query<Entity, With<Menu>>,
 ) {
-    if key.just_pressed(KeyCode::Space) {
-        commands.entity(query.single().unwrap()).despawn();
+    let selected_mode = if key.just_pressed(KeyCode::Space) {
+        Some(GameMode::Game)
+    } else if key.just_pressed(KeyCode::KeyT) {
+        Some(GameMode::Training)
+    } else {
+        None
+    };
+
+    if let Some(selected_mode) = selected_mode {
+        if let Ok(menu_entity) = query.single() {
+            commands.entity(menu_entity).despawn();
+        }
+        *mode = selected_mode;
         next_state.set(GameState::Loading);
-    }
-    if key.just_pressed(KeyCode::Tab) {
-        commands.entity(query.single().unwrap()).despawn();
-        next_state.set(GameState::PreTraining);
     }
 }
 
@@ -153,7 +174,7 @@ fn set_up(
         size: window.width(),
     });
     commands.insert_resource(ClearColor(Color::srgb(0.5, 0.7, 0.8)));
-    commands.spawn(Camera2d::default());
+    commands.spawn(Camera2d);
     commands.spawn((
         Score(0),
         Text::new("Your Score: 0"),
@@ -161,25 +182,14 @@ fn set_up(
     ));
 }
 
-fn start_game(
+fn start_round(
     mut commands: Commands,
     game_assets: Res<GameAssets>,
+    mode: Res<GameMode>,
     mut state: ResMut<NextState<GameState>>,
     mut query: Query<&mut Score>,
 ) {
-    commands.spawn((
-        Sprite {
-            image: game_assets.bird.clone(),
-            ..Default::default()
-        },
-        Transform::IDENTITY.with_scale(Vec3::splat(PIXEL_RATIO)),
-        Bird { velocity: 0.0 },
-        Ability {
-            resistance: false,
-            slowdown: false,
-            timer: Timer::from_seconds(2.0, TimerMode::Repeating),
-        },
-    ));
+    spawn_birds(&mut commands, &game_assets, *mode);
 
     let mut rand = rand::rng();
     spawn_pipes(
@@ -189,17 +199,37 @@ fn start_game(
         &game_assets.pipe,
     );
     query.single_mut().unwrap().0 = 0;
-    state.set(GameState::Running);
+    state.set(GameState::Playing);
 }
 
-fn start_train(
-    mut commands: Commands,
-    game_assets: Res<GameAssets>,
-    mut state: ResMut<NextState<GameState>>,
-    mut query: Query<&mut Score>,
-) {
+fn spawn_birds(commands: &mut Commands, game_assets: &GameAssets, mode: GameMode) {
+    match mode {
+        GameMode::Game => {
+            spawn_player_birds(commands, game_assets);
+        }
+        GameMode::Training => {
+            spawn_training_birds(commands, game_assets);
+        }
+    }
+}
+
+fn spawn_player_birds(commands: &mut Commands, game_assets: &GameAssets) {
+    for i in 0..GAME_BIRD_COUNT {
+        commands.spawn((
+            Sprite {
+                image: game_assets.bird.clone(),
+                ..Default::default()
+            },
+            Transform::from_xyz(0.0, bird_spawn_y(i, GAME_BIRD_COUNT), 0.0)
+                .with_scale(Vec3::splat(PIXEL_RATIO)),
+            Bird { velocity: 0.0 },
+        ));
+    }
+}
+
+fn spawn_training_birds(commands: &mut Commands, game_assets: &GameAssets) {
     let mut rng = rand::rng();
-    for i in 0..10 {
+    for i in 0..TRAINING_BIRD_COUNT {
         let weight = [
             rng.random_range(-1.0..1.0),
             rng.random_range(-1.0..1.0),
@@ -210,24 +240,16 @@ fn start_train(
                 image: game_assets.bird.clone(),
                 ..Default::default()
             },
-            Transform::from_xyz(0.0, i as f32 * 32. - 128., 0.0)
+            Transform::from_xyz(0.0, bird_spawn_y(i, TRAINING_BIRD_COUNT), 0.0)
                 .with_scale(Vec3::splat(PIXEL_RATIO)),
             Bird { velocity: 0.0 },
-            NetWork {
-                weights: weight.into(),
-            },
+            Network { weights: weight },
         ));
     }
+}
 
-    let mut rand = rand::rng();
-    spawn_pipes(
-        &mut commands,
-        &mut rand,
-        game_assets.size,
-        &game_assets.pipe,
-    );
-    query.single_mut().unwrap().0 = 0;
-    state.set(GameState::Training);
+fn bird_spawn_y(index: usize, total: usize) -> f32 {
+    (index as f32 - (total.saturating_sub(1) as f32 / 2.0)) * 16.0
 }
 
 fn update_score(mut query: Query<(&mut Score, &mut Text)>) {
@@ -236,46 +258,26 @@ fn update_score(mut query: Query<(&mut Score, &mut Text)>) {
     score.0 += 100;
 }
 
-fn update_bird(
-    mut query: Query<(&mut Transform, &mut Bird, &mut Ability)>,
-    time: Res<Time<Real>>,
+fn update_player_birds(
+    mut query: Query<(&mut Transform, &mut Bird), Without<Network>>,
+    time: Res<Time>,
     key: Res<ButtonInput<KeyCode>>,
 ) {
-    if let Ok((mut transform, mut bird, mut ability)) = query.single_mut() {
-        if ability.slowdown {
-            bird.velocity *= 0.95;
-        }
+    for (mut transform, mut bird) in query.iter_mut() {
         if key.just_pressed(KeyCode::Space) {
             bird.velocity = FLAP_FORCE;
         }
 
-        if ability.slowdown {
-            ability.timer.tick(time.delta());
-            if ability.timer.just_finished() {
-                ability.slowdown = false;
-            }
-        }
-
-        if key.just_pressed(KeyCode::KeyC) {
-            ability.slowdown = !ability.slowdown;
-        }
-
-        bird.velocity -= GRAVITY * time.delta_secs();
-        transform.translation.y += bird.velocity * time.delta_secs();
-
-        transform.rotation = Quat::from_rotation_z(
-            f32::clamp(bird.velocity / RATIO_ANGLE, -90.0, 90.0).to_radians(),
-        );
+        apply_bird_physics(&mut transform, &mut bird, time.delta_secs());
     }
 }
 
-fn update_train_bird(
-    mut query: Query<(&mut Transform, &mut Bird, &NetWork)>,
+fn update_training_birds(
+    mut query: Query<(&mut Transform, &mut Bird, &Network)>,
     pipes: Query<(&Transform, &Pipe), Without<Bird>>,
     time: Res<Time>,
 ) {
     for (mut transform, mut bird, network) in query.iter_mut() {
-        // Update the transform and network as needed
         let mut min_distance = f32::INFINITY;
         let mut y_distance = 0.0;
         for (pipe_transform, pipe) in pipes.iter() {
@@ -289,28 +291,27 @@ fn update_train_bird(
             }
         }
 
-        let w_1 = bird.velocity;
-        let w_2 = y_distance;
-        let w_3 = min_distance;
-
-        let input = [w_1, w_2, w_3];
-
-        let mut output = 0.;
-        for i in 0..3 {
-            output += input[i] * network.weights[i];
-        }
+        let input = [bird.velocity, y_distance, min_distance];
+        let output = input
+            .iter()
+            .zip(network.weights.iter())
+            .map(|(input, weight)| input * weight)
+            .sum::<f32>();
 
         if output > 0. {
             bird.velocity = FLAP_FORCE;
         }
 
-        bird.velocity -= GRAVITY * time.delta_secs();
-        transform.translation.y += bird.velocity * time.delta_secs();
-
-        transform.rotation = Quat::from_rotation_z(
-            f32::clamp(bird.velocity / RATIO_ANGLE, -90.0, 90.0).to_radians(),
-        );
+        apply_bird_physics(&mut transform, &mut bird, time.delta_secs());
     }
+}
+
+fn apply_bird_physics(transform: &mut Transform, bird: &mut Bird, delta_secs: f32) {
+    bird.velocity -= GRAVITY * delta_secs;
+    transform.translation.y += bird.velocity * delta_secs;
+
+    transform.rotation =
+        Quat::from_rotation_z(f32::clamp(bird.velocity / RATIO_ANGLE, -90.0, 90.0).to_radians());
 }
 
 fn update_pipes(mut query: Query<(&Pipe, &mut Transform)>, time: Res<Time>, game: Res<GameAssets>) {
@@ -326,61 +327,53 @@ fn update_pipes(mut query: Query<(&Pipe, &mut Transform)>, time: Res<Time>, game
     }
 }
 
-fn check_death(
-    bird: Query<(&Transform, &Ability), With<Bird>>,
-    pipes: Query<&Transform, With<Pipe>>,
-    mut state: ResMut<NextState<GameState>>,
-) {
-    if let Ok((bird_transform, ability)) = bird.single() {
-        if ability.resistance {
-            return;
-        }
-        if bird_transform.translation.y < -256. || bird_transform.translation.y > 256. {
-            state.set(GameState::Menu);
-            return;
-        }
-        for pipe_transform in pipes.iter() {
-            let pipe_rect = Rect::from_center_size(
-                pipe_transform.translation.truncate(),
-                Vec2::new(PIPE_WIDTH * PIXEL_RATIO, PIPE_HEIGHT * PIXEL_RATIO),
-            );
-            let bird_rect = Rect::from_center_size(
-                bird_transform.translation.truncate(),
-                Vec2::new(12.0 * PIXEL_RATIO, 8.0 * PIXEL_RATIO),
-            );
-            if collision(&pipe_rect, &bird_rect) {
-                state.set(GameState::Menu);
-                break;
-            }
-        }
-    }
-}
-
-fn check_death_train(
+fn check_bird_deaths(
     bird: Query<(&Transform, Entity), With<Bird>>,
     pipes: Query<&Transform, With<Pipe>>,
     mut commands: Commands,
+    mut state: ResMut<NextState<GameState>>,
 ) {
+    let mut birds_to_despawn = Vec::new();
+
     for (bird_transform, entity) in bird.iter() {
-        if bird_transform.translation.y < -256. || bird_transform.translation.y > 256. {
-            commands.entity(entity).despawn();
-            break;
-        }
-        for pipe_transform in pipes.iter() {
-            let pipe_rect = Rect::from_center_size(
-                pipe_transform.translation.truncate(),
-                Vec2::new(PIPE_WIDTH * PIXEL_RATIO, PIPE_HEIGHT * PIXEL_RATIO),
-            );
-            let bird_rect = Rect::from_center_size(
-                bird_transform.translation.truncate(),
-                Vec2::new(12.0 * PIXEL_RATIO, 8.0 * PIXEL_RATIO),
-            );
-            if collision(&pipe_rect, &bird_rect) {
-                commands.entity(entity).despawn();
-                break;
-            }
+        if is_bird_dead(bird_transform, &pipes) {
+            birds_to_despawn.push(entity);
         }
     }
+
+    let bird_count = bird.iter().len();
+    let dead_count = birds_to_despawn.len();
+
+    for entity in birds_to_despawn {
+        commands.entity(entity).despawn();
+    }
+
+    if bird_count == 0 || dead_count == bird_count {
+        state.set(GameState::Menu);
+    }
+}
+
+fn is_bird_dead(bird_transform: &Transform, pipes: &Query<&Transform, With<Pipe>>) -> bool {
+    if bird_transform.translation.y < -256. || bird_transform.translation.y > 256. {
+        return true;
+    }
+
+    let bird_rect = Rect::from_center_size(
+        bird_transform.translation.truncate(),
+        Vec2::new(12.0 * PIXEL_RATIO, 8.0 * PIXEL_RATIO),
+    );
+
+    for pipe_transform in pipes.iter() {
+        let pipe_rect = Rect::from_center_size(
+            pipe_transform.translation.truncate(),
+            Vec2::new(PIPE_WIDTH * PIXEL_RATIO, PIPE_HEIGHT * PIXEL_RATIO),
+        );
+        if collision(&pipe_rect, &bird_rect) {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn collision(rect: &Rect, other: &Rect) -> bool {
@@ -418,16 +411,6 @@ fn spawn_pipes(
     }
 }
 
-fn apply_skill(mut time: ResMut<Time<Virtual>>, ability: Query<&Ability>) {
-    if let Ok(ability) = ability.single() {
-        if ability.slowdown {
-            time.set_relative_speed(0.5);
-        } else {
-            time.set_relative_speed(1.0);
-        }
-    }
-}
-
 fn spawn_pipe(command: &mut Commands, pipe_image: &Handle<Image>, translation: Vec3, is_down: f32) {
     command.spawn((
         Sprite {
@@ -447,7 +430,7 @@ fn generate_offset(rand: &mut ThreadRng) -> f32 {
     rand.random_range(-PIPE_VERTICAL_OFFSET..PIPE_VERTICAL_OFFSET) * PIXEL_RATIO
 }
 
-fn clear(
+fn clear_round(
     mut commands: Commands,
     bird: Query<Entity, With<Bird>>,
     pipes: Query<Entity, With<Pipe>>,
