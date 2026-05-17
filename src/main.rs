@@ -42,6 +42,7 @@ fn main() {
         .add_systems(OnExit(GameState::Playing), clear_round)
         .init_state::<GameState>()
         .insert_resource(GameMode::default())
+        .insert_resource(TrainingSession::default())
         .insert_resource(Time::<Fixed>::from_seconds(0.5))
         .run();
 }
@@ -75,6 +76,44 @@ enum GameMode {
     #[default]
     Game,
     Training,
+}
+
+#[derive(Resource, Default)]
+struct TrainingSession {
+    generation: u64,
+    networks: Vec<[f32; 3]>,
+}
+
+impl TrainingSession {
+    fn reset(&mut self) {
+        self.generation = 1;
+        self.networks.clear();
+    }
+
+    fn ensure_networks(&mut self) {
+        if self.generation == 0 {
+            self.generation = 1;
+        }
+
+        if !self.networks.is_empty() {
+            return;
+        }
+
+        let mut rng = rand::rng();
+        self.networks = (0..TRAINING_BIRD_COUNT)
+            .map(|_| {
+                [
+                    rng.random_range(-1.0..1.0),
+                    rng.random_range(-1.0..1.0),
+                    rng.random_range(-1.0..1.0),
+                ]
+            })
+            .collect();
+    }
+
+    fn next_generation(&mut self) {
+        self.generation += 1;
+    }
 }
 
 #[derive(States, Default, Clone, Eq, PartialEq, Debug, Hash)]
@@ -143,6 +182,7 @@ fn menu(
     key: Res<ButtonInput<KeyCode>>,
     mut mode: ResMut<GameMode>,
     mut next_state: ResMut<NextState<GameState>>,
+    mut training: ResMut<TrainingSession>,
     query: Query<Entity, With<Menu>>,
 ) {
     let selected_mode = if key.just_pressed(KeyCode::Space) {
@@ -156,6 +196,9 @@ fn menu(
     if let Some(selected_mode) = selected_mode {
         if let Ok(menu_entity) = query.single() {
             commands.entity(menu_entity).despawn();
+        }
+        if selected_mode == GameMode::Training {
+            training.reset();
         }
         *mode = selected_mode;
         next_state.set(GameState::Loading);
@@ -186,10 +229,11 @@ fn start_round(
     mut commands: Commands,
     game_assets: Res<GameAssets>,
     mode: Res<GameMode>,
+    mut training: ResMut<TrainingSession>,
     mut state: ResMut<NextState<GameState>>,
-    mut query: Query<&mut Score>,
+    mut query: Query<(&mut Score, &mut Text)>,
 ) {
-    spawn_birds(&mut commands, &game_assets, *mode);
+    spawn_birds(&mut commands, &game_assets, *mode, &mut training);
 
     let mut rand = rand::rng();
     spawn_pipes(
@@ -198,17 +242,24 @@ fn start_round(
         game_assets.size,
         &game_assets.pipe,
     );
-    query.single_mut().unwrap().0 = 0;
+    let (mut score, mut text) = query.single_mut().unwrap();
+    score.0 = 0;
+    **text = format_score_text(score.0, *mode, training.generation);
     state.set(GameState::Playing);
 }
 
-fn spawn_birds(commands: &mut Commands, game_assets: &GameAssets, mode: GameMode) {
+fn spawn_birds(
+    commands: &mut Commands,
+    game_assets: &GameAssets,
+    mode: GameMode,
+    training: &mut TrainingSession,
+) {
     match mode {
         GameMode::Game => {
             spawn_player_birds(commands, game_assets);
         }
         GameMode::Training => {
-            spawn_training_birds(commands, game_assets);
+            spawn_training_birds(commands, game_assets, training);
         }
     }
 }
@@ -227,14 +278,14 @@ fn spawn_player_birds(commands: &mut Commands, game_assets: &GameAssets) {
     }
 }
 
-fn spawn_training_birds(commands: &mut Commands, game_assets: &GameAssets) {
-    let mut rng = rand::rng();
-    for i in 0..TRAINING_BIRD_COUNT {
-        let weight = [
-            rng.random_range(-1.0..1.0),
-            rng.random_range(-1.0..1.0),
-            rng.random_range(-1.0..1.0),
-        ];
+fn spawn_training_birds(
+    commands: &mut Commands,
+    game_assets: &GameAssets,
+    training: &mut TrainingSession,
+) {
+    training.ensure_networks();
+
+    for (i, weight) in training.networks.iter().copied().enumerate() {
         commands.spawn((
             Sprite {
                 image: game_assets.bird.clone(),
@@ -252,10 +303,21 @@ fn bird_spawn_y(index: usize, total: usize) -> f32 {
     (index as f32 - (total.saturating_sub(1) as f32 / 2.0)) * 16.0
 }
 
-fn update_score(mut query: Query<(&mut Score, &mut Text)>) {
+fn update_score(
+    mut query: Query<(&mut Score, &mut Text)>,
+    mode: Res<GameMode>,
+    training: Res<TrainingSession>,
+) {
     let (mut score, mut text) = query.single_mut().unwrap();
-    **text = format!("Your Score: {}", score.0);
+    **text = format_score_text(score.0, *mode, training.generation);
     score.0 += 100;
+}
+
+fn format_score_text(score: u64, mode: GameMode, generation: u64) -> String {
+    match mode {
+        GameMode::Game => format!("Your Score: {}", score),
+        GameMode::Training => format!("Generation: {}\nScore: {}", generation, score),
+    }
 }
 
 fn update_player_birds(
@@ -330,6 +392,8 @@ fn update_pipes(mut query: Query<(&Pipe, &mut Transform)>, time: Res<Time>, game
 fn check_bird_deaths(
     bird: Query<(&Transform, Entity), With<Bird>>,
     pipes: Query<&Transform, With<Pipe>>,
+    mode: Res<GameMode>,
+    mut training: ResMut<TrainingSession>,
     mut commands: Commands,
     mut state: ResMut<NextState<GameState>>,
 ) {
@@ -344,12 +408,21 @@ fn check_bird_deaths(
     let bird_count = bird.iter().len();
     let dead_count = birds_to_despawn.len();
 
-    for entity in birds_to_despawn {
-        commands.entity(entity).despawn();
+    if bird_count == 0 || dead_count == bird_count {
+        match *mode {
+            GameMode::Game => {
+                state.set(GameState::Menu);
+            }
+            GameMode::Training => {
+                training.next_generation();
+                state.set(GameState::Loading);
+            }
+        }
+        return;
     }
 
-    if bird_count == 0 || dead_count == bird_count {
-        state.set(GameState::Menu);
+    for entity in birds_to_despawn {
+        commands.entity(entity).despawn();
     }
 }
 
