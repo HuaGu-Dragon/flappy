@@ -29,15 +29,25 @@ fn main() {
         .add_systems(Update, exit_to_menu.run_if(in_state(GameState::Playing)))
         .add_systems(
             Update,
-            update_player_birds.run_if(in_state(GameState::Playing).and(in_game_mode)),
+            update_player_birds
+                .run_if(in_state(GameState::Playing).and(in_game_mode))
+                .before(update_pipes),
         )
         .add_systems(
             Update,
-            update_training_birds.run_if(in_state(GameState::Playing).and(in_training_mode)),
+            update_training_birds
+                .run_if(in_state(GameState::Playing).and(in_training_mode))
+                .before(update_pipes),
         )
         .add_systems(
             Update,
-            (update_pipes, check_bird_deaths).run_if(in_state(GameState::Playing)),
+            update_pipes
+                .run_if(in_state(GameState::Playing))
+                .before(check_bird_deaths),
+        )
+        .add_systems(
+            Update,
+            check_bird_deaths.run_if(in_state(GameState::Playing)),
         )
         .add_systems(Update, update_score.run_if(in_state(GameState::Playing)))
         .add_systems(OnExit(GameState::Playing), clear_round)
@@ -55,6 +65,7 @@ const RATIO_ANGLE: f32 = 9.;
 
 const GAME_BIRD_COUNT: usize = 1;
 const TRAINING_BIRD_COUNT: usize = 50;
+const TRAINING_TIME_SCALE: f32 = 4.0;
 const TRAINING_FLAP_THRESHOLD: f32 = 0.5;
 
 const PIPE_AMOUNT: usize = 4;
@@ -115,7 +126,9 @@ fn in_training_mode(mode: Res<GameMode>) -> bool {
     *mode == GameMode::Training
 }
 
-fn set_up_menu(mut commands: Commands) {
+fn set_up_menu(mut commands: Commands, mut time: ResMut<Time<Virtual>>) {
+    time.set_relative_speed(1.0);
+
     commands
         .spawn((
             Node {
@@ -195,8 +208,14 @@ fn start_round(
     mode: Res<GameMode>,
     mut training: ResMut<TrainingSession>,
     mut state: ResMut<NextState<GameState>>,
+    mut time: ResMut<Time<Virtual>>,
     mut query: Query<(&mut Score, &mut Text)>,
 ) {
+    time.set_relative_speed(match *mode {
+        GameMode::Game => 1.0,
+        GameMode::Training => TRAINING_TIME_SCALE,
+    });
+
     spawn_birds(&mut commands, &game_assets, *mode, &mut training);
 
     let mut rand = rand::rng();
@@ -347,6 +366,7 @@ fn update_training_birds(
             let distance = pipe_transform.translation.x - transform.translation.x;
             if distance > 0. && distance < pipe_distance {
                 pipe_distance = distance;
+                // Pipe(1.0) is the upper pipe; subtracting this offset gives the gap center.
                 gap_center_y = pipe_transform.translation.y - get_centered_pipe_position();
             }
         }
@@ -386,8 +406,10 @@ fn exit_to_menu(
     key: Res<ButtonInput<KeyCode>>,
     mut mode: ResMut<GameMode>,
     mut state: ResMut<NextState<GameState>>,
+    mut time: ResMut<Time<Virtual>>,
 ) {
     if key.just_pressed(KeyCode::Escape) {
+        time.set_relative_speed(1.0);
         *mode = GameMode::Game;
         state.set(GameState::Menu);
     }
