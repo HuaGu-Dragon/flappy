@@ -1,7 +1,10 @@
 use bevy::prelude::Resource;
 use rand::{RngExt, rngs::ThreadRng};
+use serde::{Deserialize, Serialize};
+use std::fs;
 
 pub const SENSOR_COUNT: usize = 4;
+const BEST_BRAIN_PATH: &str = "best_brain.json";
 const HIDDEN_LAYERS: [usize; 1] = [8];
 const OUTPUT_COUNT: usize = 1;
 const ELITE_COUNT: usize = 2;
@@ -23,16 +26,19 @@ pub struct TrainingSession {
     population: Vec<Individual>,
     last_generation_best_fitness: u64,
     best_ever_fitness: u64,
+    best_ever_network: Option<NeuralNetwork>,
     stagnant_generations: u64,
 }
 
 impl Default for TrainingSession {
     fn default() -> Self {
+        let saved_best = load_saved_best();
         Self {
             generation: 1,
             population: Vec::new(),
             last_generation_best_fitness: 0,
-            best_ever_fitness: 0,
+            best_ever_fitness: saved_best.as_ref().map(|saved| saved.fitness).unwrap_or(0),
+            best_ever_network: saved_best.map(|saved| saved.network),
             stagnant_generations: 0,
         }
     }
@@ -43,7 +49,6 @@ impl TrainingSession {
         self.generation = 1;
         self.population.clear();
         self.last_generation_best_fitness = 0;
-        self.best_ever_fitness = 0;
         self.stagnant_generations = 0;
     }
 
@@ -67,6 +72,10 @@ impl TrainingSession {
         self.best_ever_fitness
     }
 
+    pub fn best_network(&self) -> Option<&NeuralNetwork> {
+        self.best_ever_network.as_ref()
+    }
+
     pub fn prepare_generation(&mut self, population_size: usize) {
         if self.population.len() == population_size {
             return;
@@ -74,8 +83,11 @@ impl TrainingSession {
 
         let mut rng = rand::rng();
         self.population = Vec::with_capacity(population_size);
-        self.population
-            .push(Individual::new(NeuralNetwork::gap_follower()));
+        self.population.push(Individual::new(
+            self.best_ever_network
+                .clone()
+                .unwrap_or_else(NeuralNetwork::gap_follower),
+        ));
 
         let seed_mutation = MutationConfig {
             rate: 0.35,
@@ -84,7 +96,10 @@ impl TrainingSession {
         };
         let seeded_count = (population_size / 5).max(1);
         for _ in 1..seeded_count {
-            let mut network = NeuralNetwork::gap_follower();
+            let mut network = self
+                .best_ever_network
+                .clone()
+                .unwrap_or_else(NeuralNetwork::gap_follower);
             network.mutate(&seed_mutation, &mut rng);
             self.population.push(Individual::new(network));
         }
@@ -105,7 +120,11 @@ impl TrainingSession {
     pub fn record_fitness(&mut self, index: usize, fitness: u64) {
         if let Some(individual) = self.population.get_mut(index) {
             individual.fitness = individual.fitness.max(fitness);
-            self.best_ever_fitness = self.best_ever_fitness.max(individual.fitness);
+            if individual.fitness > self.best_ever_fitness {
+                self.best_ever_fitness = individual.fitness;
+                self.best_ever_network = Some(individual.network.clone());
+                save_best_network(individual.fitness, &individual.network);
+            }
         }
     }
 
@@ -208,7 +227,7 @@ impl Individual {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct NeuralNetwork {
     layers: Vec<Layer>,
 }
@@ -283,7 +302,7 @@ impl NeuralNetwork {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Layer {
     neurons: Vec<Neuron>,
 }
@@ -329,7 +348,7 @@ impl Layer {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Neuron {
     weights: Vec<f32>,
     bias: f32,
@@ -413,4 +432,26 @@ fn mutate_gene(gene: &mut f32, mutation: &MutationConfig, rng: &mut ThreadRng) {
 
 fn sigmoid(value: f32) -> f32 {
     1.0 / (1.0 + (-value).exp())
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedBest {
+    fitness: u64,
+    network: NeuralNetwork,
+}
+
+fn load_saved_best() -> Option<SavedBest> {
+    let content = fs::read_to_string(BEST_BRAIN_PATH).ok()?;
+    serde_json::from_str(&content).ok()
+}
+
+fn save_best_network(fitness: u64, network: &NeuralNetwork) {
+    let saved = SavedBest {
+        fitness,
+        network: network.clone(),
+    };
+
+    if let Ok(json) = serde_json::to_string_pretty(&saved) {
+        let _ = fs::write(BEST_BRAIN_PATH, json);
+    }
 }

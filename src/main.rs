@@ -35,8 +35,8 @@ fn main() {
         )
         .add_systems(
             Update,
-            update_training_birds
-                .run_if(in_state(GameState::Playing).and(in_training_mode))
+            update_network_birds
+                .run_if(in_state(GameState::Playing))
                 .before(update_pipes),
         )
         .add_systems(
@@ -116,16 +116,18 @@ struct Menu;
 
 #[derive(Component)]
 struct Network {
-    population_index: usize,
+    population_index: Option<usize>,
     brain: NeuralNetwork,
 }
 
+#[derive(Component)]
+struct PlayerBird;
+
+#[derive(Component)]
+struct BestBird;
+
 fn in_game_mode(mode: Res<GameMode>) -> bool {
     *mode == GameMode::Game
-}
-
-fn in_training_mode(mode: Res<GameMode>) -> bool {
-    *mode == GameMode::Training
 }
 
 fn set_up_menu(mut commands: Commands, mut time: ResMut<Time<Virtual>>) {
@@ -248,7 +250,7 @@ fn spawn_birds(
 ) {
     match mode {
         GameMode::Game => {
-            spawn_player_birds(commands, game_assets);
+            spawn_player_birds(commands, game_assets, training);
         }
         GameMode::Training => {
             spawn_training_birds(commands, game_assets, training);
@@ -256,7 +258,11 @@ fn spawn_birds(
     }
 }
 
-fn spawn_player_birds(commands: &mut Commands, game_assets: &GameAssets) {
+fn spawn_player_birds(
+    commands: &mut Commands,
+    game_assets: &GameAssets,
+    training: &TrainingSession,
+) {
     for _ in 0..GAME_BIRD_COUNT {
         commands.spawn((
             Sprite {
@@ -265,6 +271,24 @@ fn spawn_player_birds(commands: &mut Commands, game_assets: &GameAssets) {
             },
             Transform::IDENTITY.with_scale(Vec3::splat(PIXEL_RATIO)),
             Bird { velocity: 0.0 },
+            PlayerBird,
+        ));
+    }
+
+    if let Some(brain) = training.best_network() {
+        commands.spawn((
+            Sprite {
+                image: game_assets.bird.clone(),
+                color: Color::srgba(0.1, 0.9, 0.3, 0.55),
+                ..Default::default()
+            },
+            Transform::from_xyz(0.0, 0.0, 1.0).with_scale(Vec3::splat(PIXEL_RATIO)),
+            Bird { velocity: 0.0 },
+            Network {
+                population_index: None,
+                brain: brain.clone(),
+            },
+            BestBird,
         ));
     }
 }
@@ -285,7 +309,7 @@ fn spawn_training_birds(
             Transform::IDENTITY.with_scale(Vec3::splat(PIXEL_RATIO)),
             Bird { velocity: 0.0 },
             Network {
-                population_index: i,
+                population_index: Some(i),
                 brain: brain.clone(),
             },
         ));
@@ -347,7 +371,7 @@ fn update_player_birds(
     }
 }
 
-fn update_training_birds(
+fn update_network_birds(
     mut query: Query<(&mut Transform, &mut Bird, &Network)>,
     pipes: Query<(&Transform, &Pipe), Without<Bird>>,
     time: Res<Time>,
@@ -446,7 +470,7 @@ fn current_pipe_speed(score: u64) -> f32 {
 }
 
 fn check_bird_deaths(
-    bird: Query<(&Transform, Entity, Option<&Network>), With<Bird>>,
+    bird: Query<(&Transform, Entity, Option<&Network>, Option<&PlayerBird>), With<Bird>>,
     pipes: Query<&Transform, With<Pipe>>,
     mode: Res<GameMode>,
     score: Query<&Score>,
@@ -457,10 +481,15 @@ fn check_bird_deaths(
     let mut birds_to_despawn = Vec::new();
     let current_fitness = score.single().map(|score| score.0).unwrap_or_default();
 
-    for (bird_transform, entity, network) in bird.iter() {
+    let mut player_dead = false;
+
+    for (bird_transform, entity, network, player) in bird.iter() {
         if is_bird_dead(bird_transform, &pipes) {
-            if let Some(network) = network {
-                training.record_fitness(network.population_index, current_fitness);
+            if let Some(index) = network.and_then(|network| network.population_index) {
+                training.record_fitness(index, current_fitness);
+            }
+            if player.is_some() {
+                player_dead = true;
             }
             birds_to_despawn.push(entity);
         }
@@ -469,17 +498,20 @@ fn check_bird_deaths(
     let bird_count = bird.iter().len();
     let dead_count = birds_to_despawn.len();
 
-    if bird_count == 0 || dead_count == bird_count {
-        match *mode {
-            GameMode::Game => {
+    match *mode {
+        GameMode::Game => {
+            if player_dead || bird_count == 0 {
                 state.set(GameState::Menu);
-            }
-            GameMode::Training => {
-                training.evolve_next_generation(TRAINING_BIRD_COUNT);
-                state.set(GameState::Loading);
+                return;
             }
         }
-        return;
+        GameMode::Training => {
+            if bird_count == 0 || dead_count == bird_count {
+                training.evolve_next_generation(TRAINING_BIRD_COUNT);
+                state.set(GameState::Loading);
+                return;
+            }
+        }
     }
 
     for entity in birds_to_despawn {
