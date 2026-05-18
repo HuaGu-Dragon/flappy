@@ -71,10 +71,12 @@ const TRAINING_FLAP_THRESHOLD: f32 = 0.5;
 const PIPE_AMOUNT: usize = 4;
 const PIPE_WIDTH: f32 = 18.;
 const PIPE_HEIGHT: f32 = 144.;
-const PIPE_VERTICAL_GAP: f32 = 25.;
+const PIPE_VERTICAL_GAP: f32 = 18.;
 const PIPE_VERTICAL_OFFSET: f32 = 22.;
 const PIPE_HORIZONTAL_GAP: f32 = 75.;
-const PIPE_SPEED: f32 = 160.;
+const PIPE_BASE_SPEED: f32 = 160.;
+const PIPE_SPEED_ACCELERATION: f32 = 6.;
+const PIPE_MAX_SPEED: f32 = 260.;
 
 #[derive(Resource)]
 pub struct GameAssets {
@@ -255,14 +257,13 @@ fn spawn_birds(
 }
 
 fn spawn_player_birds(commands: &mut Commands, game_assets: &GameAssets) {
-    for i in 0..GAME_BIRD_COUNT {
+    for _ in 0..GAME_BIRD_COUNT {
         commands.spawn((
             Sprite {
                 image: game_assets.bird.clone(),
                 ..Default::default()
             },
-            Transform::from_xyz(0.0, bird_spawn_y(i, GAME_BIRD_COUNT), 0.0)
-                .with_scale(Vec3::splat(PIXEL_RATIO)),
+            Transform::IDENTITY.with_scale(Vec3::splat(PIXEL_RATIO)),
             Bird { velocity: 0.0 },
         ));
     }
@@ -281,8 +282,7 @@ fn spawn_training_birds(
                 image: game_assets.bird.clone(),
                 ..Default::default()
             },
-            Transform::from_xyz(0.0, bird_spawn_y(i, TRAINING_BIRD_COUNT), 0.0)
-                .with_scale(Vec3::splat(PIXEL_RATIO)),
+            Transform::IDENTITY.with_scale(Vec3::splat(PIXEL_RATIO)),
             Bird { velocity: 0.0 },
             Network {
                 population_index: i,
@@ -290,10 +290,6 @@ fn spawn_training_birds(
             },
         ));
     }
-}
-
-fn bird_spawn_y(index: usize, total: usize) -> f32 {
-    (index as f32 - (total.saturating_sub(1) as f32 / 2.0)) * 16.0
 }
 
 fn update_score(
@@ -423,17 +419,30 @@ fn apply_bird_physics(transform: &mut Transform, bird: &mut Bird, delta_secs: f3
         Quat::from_rotation_z(f32::clamp(bird.velocity / RATIO_ANGLE, -90.0, 90.0).to_radians());
 }
 
-fn update_pipes(mut query: Query<(&Pipe, &mut Transform)>, time: Res<Time>, game: Res<GameAssets>) {
+fn update_pipes(
+    mut query: Query<(&Pipe, &mut Transform)>,
+    time: Res<Time>,
+    game: Res<GameAssets>,
+    score: Query<&Score>,
+) {
     let mut rand = rand::rng();
     let y_off = generate_offset(&mut rand);
+    let score = score.single().map(|score| score.0).unwrap_or_default();
+    let pipe_speed = current_pipe_speed(score);
+
     for (pipe, mut transform) in query.iter_mut() {
-        transform.translation.x -= PIPE_SPEED * time.delta_secs();
+        transform.translation.x -= pipe_speed * time.delta_secs();
 
         if PIPE_WIDTH * PIXEL_RATIO / 2. + transform.translation.x < -game.size / 2. {
             transform.translation.x += PIPE_AMOUNT as f32 * PIPE_HORIZONTAL_GAP * PIXEL_RATIO;
             transform.translation.y = get_centered_pipe_position() * pipe.0 + y_off;
         }
     }
+}
+
+fn current_pipe_speed(score: u64) -> f32 {
+    let elapsed_seconds = score as f32 / 1000.0;
+    (PIPE_BASE_SPEED + elapsed_seconds * PIPE_SPEED_ACCELERATION).min(PIPE_MAX_SPEED)
 }
 
 fn check_bird_deaths(
