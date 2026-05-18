@@ -473,8 +473,20 @@ fn current_pipe_speed(score: u64) -> f32 {
     (PIPE_BASE_SPEED + elapsed_seconds * PIPE_SPEED_ACCELERATION).min(PIPE_MAX_SPEED)
 }
 
+type BirdQuery<'world, 'state, 'a> = Query<
+    'world,
+    'state,
+    (
+        &'a Transform,
+        Entity,
+        Option<&'a Network>,
+        Option<&'a PlayerBird>,
+    ),
+    With<Bird>,
+>;
+
 fn check_bird_deaths(
-    bird: Query<(&Transform, Entity, Option<&Network>, Option<&PlayerBird>), With<Bird>>,
+    bird: BirdQuery,
     pipes: Query<&Transform, With<Pipe>>,
     mode: Res<GameMode>,
     score: Query<&Score>,
