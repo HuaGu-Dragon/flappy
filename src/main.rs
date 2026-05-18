@@ -77,6 +77,8 @@ const PIPE_HORIZONTAL_GAP: f32 = 75.;
 const PIPE_BASE_SPEED: f32 = 160.;
 const PIPE_SPEED_ACCELERATION: f32 = 6.;
 const PIPE_MAX_SPEED: f32 = 260.;
+const BIRD_WIDTH: f32 = 12.0;
+const BIRD_HEIGHT: f32 = 8.0;
 
 #[derive(Resource)]
 pub struct GameAssets {
@@ -377,21 +379,23 @@ fn update_network_birds(
     time: Res<Time>,
 ) {
     for (mut transform, mut bird, network) in query.iter_mut() {
-        let mut pipe_distance = f32::INFINITY;
+        let mut pipe_distance_to_trailing_edge = f32::INFINITY;
         let mut gap_center_y = 0.0;
         for (pipe_transform, pipe) in pipes.iter() {
             if pipe.0 < 0. {
                 continue;
             }
-            let distance = pipe_transform.translation.x - transform.translation.x;
-            if distance > 0. && distance < pipe_distance {
-                pipe_distance = distance;
+            let trailing_edge_x =
+                pipe_transform.translation.x + (PIPE_WIDTH + BIRD_WIDTH) * PIXEL_RATIO / 2.0;
+            let distance = trailing_edge_x - transform.translation.x;
+            if distance >= 0.0 && distance < pipe_distance_to_trailing_edge {
+                pipe_distance_to_trailing_edge = distance;
                 // Pipe(1.0) is the upper pipe; subtracting this offset gives the gap center.
                 gap_center_y = pipe_transform.translation.y - get_centered_pipe_position();
             }
         }
 
-        let pipe_distance = pipe_distance.min(512.0);
+        let pipe_distance = pipe_distance_to_trailing_edge.min(512.0);
         let input = build_training_inputs(
             transform.translation.y,
             bird.velocity,
@@ -526,7 +530,7 @@ fn is_bird_dead(bird_transform: &Transform, pipes: &Query<&Transform, With<Pipe>
 
     let bird_rect = Rect::from_center_size(
         bird_transform.translation.truncate(),
-        Vec2::new(12.0 * PIXEL_RATIO, 8.0 * PIXEL_RATIO),
+        Vec2::new(BIRD_WIDTH * PIXEL_RATIO, BIRD_HEIGHT * PIXEL_RATIO),
     );
 
     for pipe_transform in pipes.iter() {
